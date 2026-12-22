@@ -1,0 +1,15 @@
+# systemd USER timer template: backstop for judge-review@NAME.path (#40), one instance per Hermes profile.
+# Starts judge-review@NAME.service (run_judge.py --pending, which also releases that profile's due deferred
+# requests) 2 min after the timer starts and then 5 min after each run of the service ends.
+#   systemctl --user daemon-reload && systemctl --user enable --now judge-review@NAME.timer
+[Unit]
+Description=judge: run the review queue of Hermes profile %i every few minutes (backstop)
+
+[Timer]
+Unit=judge-review@%i.service
+OnActiveSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

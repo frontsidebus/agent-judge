@@ -1,0 +1,20 @@
+# systemd USER path template: run the judge of ONE Hermes profile whenever review requests land in its queue/
+# (not queue/deferred/). The instance name is the profile; ${JUDGE_HERMES_ROOT} (the default Hermes home) is
+# rendered by judge/install.sh, which enables instances with --profile NAME / --all-profiles.
+#   systemctl --user daemon-reload && systemctl --user enable --now judge-review@NAME.path
+[Unit]
+Description=judge: watch the review queue of Hermes profile %i
+# #41: alert when this path unit fails (e.g. trigger limit hit, or the service refused to start).
+OnFailure=judge-alert@%n.service
+
+[Path]
+PathChanged=${JUDGE_HERMES_ROOT}/profiles/%i/review/queue
+MakeDirectory=yes
+DirectoryMode=0700
+Unit=judge-review@%i.service
+# As judge-review.path (#40): a burst of queue writes must never fail this unit.
+TriggerLimitIntervalSec=2s
+TriggerLimitBurst=1000
+
+[Install]
+WantedBy=default.target

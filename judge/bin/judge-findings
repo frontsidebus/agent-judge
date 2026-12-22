@@ -23,6 +23,8 @@ finding that has any.
 Runner health (#41), printed to stderr first: a WARNING when the oldest ready review request has waited longer
 than JUDGE_STALL_MINUTES (default 15) with no runner busy, and when `systemctl --user is-failed` reports a
 judge-review unit failed (skipped when JUDGE_CHECK_UNITS=0 or systemctl is missing). Both print the fix command.
+The same stall check runs for every OTHER Hermes profile ($HERMES_HOME/profiles/*/review): a profile whose
+queue no judge-review@<profile> runner serves is named, with the install.sh command that enables one.
 Colors are used only when stdout is a TTY and NO_COLOR is unset.
 """
 import json
@@ -116,24 +118,39 @@ def describe_ack(it):
 UNITS = ("judge-review.service", "judge-review.path", "judge-review.timer")
 
 
+def runner_units():
+    """The units serving this home: judge-review.* or, for a Hermes profile, judge-review@<profile>.*."""
+    try:
+        from lib import config as LC
+        return LC.runner_units(LC.split_profile(str(C.hermes_home()))[1])
+    except Exception:
+        return UNITS
+
+
 def failed_units():
     """judge-review units systemd reports as failed ([] when unknown, or JUDGE_CHECK_UNITS=0)."""
     if os.environ.get("JUDGE_CHECK_UNITS", "1") == "0" or not shutil.which("systemctl"):
         return []
+    units = runner_units()
     try:
-        p = subprocess.run(["systemctl", "--user", "is-failed", *UNITS], capture_output=True, text=True, timeout=5)
+        p = subprocess.run(["systemctl", "--user", "is-failed", *units], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     states = p.stdout.split()
-    return [u for u, s in zip(UNITS, states) if s.strip() == "failed"]
+    return [u for u, s in zip(units, states) if s.strip() == "failed"]
 
 
 def health_warnings(root):
     out = []
     bad = failed_units()
     if bad:
+        svc, path, _timer = runner_units()
         out.append(f"WARNING: judge runner is not running: {' '.join(bad)} failed. Fix: systemctl --user "
-                   "reset-failed judge-review.service judge-review.path && systemctl --user start judge-review.path")
+                   f"reset-failed {svc} {path} && systemctl --user start {path}")
+    try:  # other Hermes profiles whose queue nobody judges (each needs its own judge-review@<profile> units)
+        out.extend(Q.profile_stall_line(st) for st in Q.profile_stalls())
+    except Exception:
+        pass
     try:  # 0a data boundary: say plainly when the frontier judge is off because no site env resolves
         from lib import config as LC
         cfg = LC.load_config()

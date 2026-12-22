@@ -354,8 +354,9 @@ def _ship_all_units(env):
                 shutil.copy2(f, env.judge / sub / f.name)
 
 
+PROFILE_TEMPLATES = ("judge-review@.service", "judge-review@.path", "judge-review@.timer")
 SHIPPED = ("judge-review.service", "judge-review.path", "judge-review.timer", "judge-alert@.service",
-           "judge-runaway-watch.service")
+           "judge-runaway-watch.service", *PROFILE_TEMPLATES)
 
 
 def test_units_have_limits_timer_and_alerts(env):
@@ -414,7 +415,10 @@ def test_rendered_units_pass_systemd_analyze_verify(env):
     manager, it does not touch the running user units). Any warning (unknown key, bad value) fails."""
     _ship_all_units(env)
     env.run("--apply", "--with-units", "--python", sys.executable)
-    names = [n for n in SHIPPED if n != "judge-alert@.service"] + ["judge-alert@judge-review.service.service"]
+    names = [n for n in SHIPPED if "@." not in n] + ["judge-alert@judge-review.service.service"]
+    # the per-profile templates as instances (also a name with - and .), and the alert unit their OnFailure= starts
+    names += [n.replace("@.", f"@{prof}.") for n in PROFILE_TEMPLATES for prof in ("alpha", "my-prof.2")]
+    names += ["judge-alert@judge-review@alpha.service.service"]
     p = subprocess.run(["systemd-analyze", "--user", "verify", *names], cwd=env.units, capture_output=True,
                        text=True, timeout=60)
     out = (p.stdout + p.stderr).strip()
@@ -503,3 +507,180 @@ def test_inline_site_env_lookup_without_shared_lib(env):
     p = env.run("--apply", site_arg=False)
     assert f"site.env      {env.site}" in p.stdout
     assert je.read_text().splitlines() == ["JUDGE_MODE=frontier", f"SITE_ENV={env.site}"]
+
+
+# ---------------------------------------------------------------- per-profile runner units (--profile)
+def _profile(env, name, hooks=True, queue=False):
+    d = env.hermes / "profiles" / name
+    d.mkdir(parents=True)
+    (d / "config.yaml").write_text("hooks:\n  post_tool_call:\n  - command: python3 /x/judge/hooks/enqueue.py\n"
+                                   if hooks else "model: {}\n")
+    if queue:
+        (d / "review" / "queue").mkdir(parents=True)
+    return d
+
+
+def _stub_systemctl(env, monkeypatch):
+    stub = env.tmp / "stub"
+    stub.mkdir()
+    log = env.tmp / "systemctl.log"
+    (stub / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+    (stub / "systemctl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}:{os.environ['PATH']}")
+    return log
+
+
+def test_profile_dry_run_prints_plan_and_changes_nothing(env):
+    _ship_all_units(env)
+    prof = _profile(env, "alpha")
+    before = env.config.read_text()
+    p = env.run("--profile", "alpha")
+    assert "profile runner units (dry-run)" in p.stdout
+    for t in PROFILE_TEMPLATES:
+        assert f"units: would install {env.judge}/runner/units/{t} -> {env.units}/{t}" in p.stdout
+    assert f"profile alpha: would serve {prof}/review with judge-review@alpha.path judge-review@alpha.timer" in p.stdout
+    assert "systemctl --user enable --now judge-review@alpha.path judge-review@alpha.timer" in p.stdout
+    assert "Dry run: nothing changed" in p.stdout
+    assert not env.units.exists() and not (prof / "review").exists()
+    assert env.config.read_text() == before and env.backups() == []
+
+
+def test_profile_apply_renders_templates_for_the_profile_dir(env):
+    _ship_all_units(env)
+    prof = _profile(env, "alpha")
+    py = env.tmp / "bin" / "python3"
+    py.parent.mkdir()
+    py.symlink_to(sys.executable)
+    p = env.run("--profile", "alpha", "--apply", "--python", str(py))
+    # only the templates and the alert template they need: the default units are not touched by --profile
+    assert sorted(x.name for x in env.units.iterdir()) == sorted((*PROFILE_TEMPLATES, "judge-alert@.service"))
+    svc = (env.units / "judge-review@.service").read_text()
+    body = "\n".join(ln for ln in svc.splitlines() if not ln.lstrip().startswith("#"))
+    assert "${" not in body
+    # instance name -> directory: HERMES_HOME and the review dir are the profile's, set on the command line
+    assert (f"ExecStart=/usr/bin/env HERMES_HOME={env.hermes}/profiles/%i "
+            f"JUDGE_REVIEW_DIR={env.hermes}/profiles/%i/review {py} {env.judge}/runner/run_judge.py --pending") in body
+    assert f"Environment=JUDGE_USAGE_DIR={env.review}" in body          # one frontier budget: the default home's
+    assert "StartLimitIntervalSec=0" in body and "OnFailure=judge-alert@%n.service" in body
+    assert "UnsetEnvironment=ANTHROPIC_BASE_URL" in body and "[Install]" not in body
+    path = (env.units / "judge-review@.path").read_text()
+    assert f"PathChanged={env.hermes}/profiles/%i/review/queue\n" in path and "Unit=judge-review@%i.service" in path
+    assert "TriggerLimitBurst=1000" in path and "OnFailure=judge-alert@%n.service" in path
+    timer = (env.units / "judge-review@.timer").read_text()
+    assert "Unit=judge-review@%i.service" in timer and "OnUnitInactiveSec=5min" in timer
+    assert f"Environment=JUDGE_REVIEW_DIR={env.review}" in (env.units / "judge-alert@.service").read_text()
+    for d in ("queue", "queue/deferred", "evidence", "findings", "acks", "done", "snapshots"):
+        assert (prof / "review" / d).is_dir()
+    assert stat.S_IMODE((prof / "review").stat().st_mode) == 0o700
+    assert "systemctl --user enable --now judge-review@alpha.path judge-review@alpha.timer" in p.stdout
+    assert env.backups() == []                                       # no config.yaml is edited
+    again = env.run("--profile", "alpha", "--apply", "--python", str(py))  # idempotent
+    assert (env.units / "judge-review@.service").read_text() == svc and again.returncode == 0
+
+
+def test_profile_keeps_an_installed_alert_template(env):
+    _ship_all_units(env)
+    _profile(env, "alpha")
+    env.units.mkdir()
+    (env.units / "judge-alert@.service").write_text("# rendered earlier\n")
+    env.run("--profile", "alpha", "--apply")
+    assert (env.units / "judge-alert@.service").read_text() == "# rendered earlier\n"
+
+
+def test_all_profiles_start_drives_systemctl_per_instance(env, monkeypatch):
+    _ship_all_units(env)
+    _profile(env, "alpha")
+    _profile(env, "beta", hooks=False)
+    (env.hermes / "profiles" / "not-a-profile").mkdir()               # no config.yaml: not a profile
+    log = _stub_systemctl(env, monkeypatch)
+    p = env.run("--all-profiles", "--apply", "--start")
+    inst = "judge-review@alpha.path judge-review@alpha.timer judge-review@beta.path judge-review@beta.timer"
+    assert log.read_text().splitlines() == [
+        "--user daemon-reload",
+        f"--user reset-failed judge-review@alpha.service judge-review@beta.service {inst}",
+        f"--user enable --now {inst}",
+        f"--user restart {inst}",
+    ]
+    assert "profile 'beta' has no judge hooks" in p.stderr and "profile 'alpha' has no judge hooks" not in p.stderr
+    assert "not-a-profile" not in p.stdout
+
+
+def test_profile_rejects_unknown_and_unsafe_names(env):
+    _ship_all_units(env)
+    _profile(env, "alpha")
+    p = env.run("--profile", "ghost", "--apply", check=False)
+    assert p.returncode != 0 and "no such Hermes profile: ghost" in p.stderr
+    for bad in ("../alpha", "a b", "-x", ""):
+        p = env.run("--profile", bad, "--apply", check=False)
+        assert p.returncode != 0, bad
+    assert not env.units.exists()
+    (env.hermes / "profiles" / "alpha" / "config.yaml").unlink()
+    (env.hermes / "profiles" / "alpha").rmdir()
+    p = env.run("--all-profiles", check=False)
+    assert p.returncode != 0 and "no Hermes profile found" in p.stderr
+
+
+def test_profile_uninstall_disables_only_the_instances(env, monkeypatch):
+    _ship_all_units(env)
+    _profile(env, "alpha")
+    env.run("--profile", "alpha", "--apply")
+    p = env.run("--uninstall", "--profile", "alpha")
+    assert "systemctl --user disable --now judge-review@alpha.path judge-review@alpha.timer" in p.stdout
+    assert (env.units / "judge-review@.service").exists()             # templates stay: other profiles use them
+    log = _stub_systemctl(env, monkeypatch)
+    env.run("--uninstall", "--profile", "alpha", "--start")
+    assert log.read_text().splitlines() == ["--user disable --now judge-review@alpha.path judge-review@alpha.timer"]
+    assert (env.hermes / "profiles" / "alpha" / "review").is_dir()    # review data is kept
+
+
+def test_full_uninstall_also_disables_profile_instances(env):
+    _ship_all_units(env)
+    env.run("--apply", "--with-units")
+    wants = env.units / "default.target.wants"
+    wants.mkdir()
+    (wants / "judge-review@alpha.path").symlink_to(env.units / "judge-review@.path")   # as `systemctl enable` does
+    (env.units / "timers.target.wants").mkdir()
+    (env.units / "timers.target.wants" / "judge-review@alpha.timer").symlink_to(env.units / "judge-review@.timer")
+    p = env.run("--uninstall", "--with-units")
+    line = next(ln for ln in p.stdout.splitlines() if "disable --now" in ln)
+    assert "judge-review.path" in line and "judge-review@alpha.path" in line and "judge-review@alpha.timer" in line
+    assert not (env.units / "judge-review@.service").exists()
+
+
+def test_default_install_warns_about_an_unserved_profile(env):
+    """A profile whose hooks enqueue (it has review/queue) and that no enabled instance serves is named."""
+    _ship_all_units(env)
+    _profile(env, "alpha", queue=True)
+    _profile(env, "beta", queue=True)
+    _profile(env, "idle")                                             # never queued anything: not reported
+    p = env.run("--apply", "--with-units")
+    assert "Hermes profile 'alpha' queues review requests" in p.stderr and "--profile alpha --apply --start" in p.stderr
+    assert "Hermes profile 'beta'" in p.stderr and "'idle'" not in p.stderr
+    wants = env.units / "default.target.wants"
+    wants.mkdir()
+    (wants / "judge-review@alpha.path").symlink_to(env.units / "judge-review@.path")
+    p = env.run("--apply", "--with-units")
+    assert "Hermes profile 'alpha'" not in p.stderr and "Hermes profile 'beta'" in p.stderr
+    p = env.run("--profile", "beta")                                 # setting up beta: nothing left unserved
+    assert "queues review requests" not in p.stderr
+    p = env.run("--apply")                                           # units are installed here: still checked
+    assert "Hermes profile 'beta'" in p.stderr
+
+
+def test_with_units_refuses_a_profile_home(env):
+    """--hermes-home <root>/profiles/NAME --with-units would render the DEFAULT units for that profile."""
+    _ship_all_units(env)
+    prof = _profile(env, "alpha")
+    (prof / "config.yaml").write_text(SAMPLE_NO_HOOKS)
+    cmd_env = {k: v for k, v in os.environ.items() if not k.startswith(("JUDGE_", "HERMES_", "SPARK_", "EDGE_"))}
+    cmd_env["HOME"] = str(env.home)
+    base = ["bash", str(env.judge / "install.sh"), "--hermes-home", str(prof), "--hermes-python", VENV_PY,
+            "--hermes-src", str(env.src), "--site-env", str(env.site), "--unit-dir", str(env.units)]
+    p = subprocess.run([*base, "--apply", "--with-units"], capture_output=True, text=True, env=cmd_env, timeout=60)
+    assert p.returncode != 0 and "--profile alpha" in p.stderr and not env.units.exists()
+    p = subprocess.run([*base, "--profile", "alpha"], capture_output=True, text=True, env=cmd_env, timeout=60)
+    assert p.returncode != 0 and "not a profile's home" in p.stderr
+    p = subprocess.run([*base, "--apply"], capture_output=True, text=True, env=cmd_env, timeout=60)
+    assert p.returncode == 0, p.stderr                               # hooks into a profile: as before
+    assert _managed(_yaml((prof / "config.yaml").read_text())["hooks"]["pre_tool_call"])
+    assert (prof / "review" / "queue").is_dir()

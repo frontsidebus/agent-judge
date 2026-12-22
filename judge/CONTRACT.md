@@ -59,7 +59,10 @@ judge/
 ```
 
 ## Runtime directories (env-overridable)
-- `HERMES_HOME` (default `~/.hermes`)
+- `HERMES_HOME` (default `~/.hermes`). A Hermes profile (`hermes -p NAME`) runs with
+  `HERMES_HOME=<root>/profiles/NAME`: everything below exists once per profile, hooks of a profile write to that
+  profile's review dir, and `judge-review@NAME.{path,timer,service}` serve it (`lib/config.split_profile`,
+  `runner_units`; names match `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`).
 - `JUDGE_REVIEW_DIR` (default `$HERMES_HOME/review`):
 ```
 queue/<request-id>.json          pending review requests, ready to judge (watched by judge-review.path)
@@ -86,7 +89,9 @@ inject.log                       C5: one line when the count of skipped local-mo
 enqueue.log                      enqueue.py: one line per interrupted turn with no change that was not enqueued (#51)
 hook-errors.log                  errors of the fail-open hooks (enqueue, verify, inject)
 runner.log                       runner messages; judge-alert@.service appends `ALERT: judge unit ... failed` lines
-usage.json (+ usage.json.lock)   frontier calls and reported cost of the current UTC day
+usage.json (+ usage.json.lock)   frontier calls and reported cost of the current UTC day; in `$JUDGE_USAGE_DIR`
+                                 instead when that is set (the judge-review@ units: the default home's review dir)
+.profile-warn.json               default runner: {profile: oldest stalled request id} it already warned about
 .alert-state.json                runner/alert.py: last desktop alert per unit (rate limit)
 .runner.lock                     flock held by run_judge.py while it runs (one runner at a time)
 ```
@@ -1221,6 +1226,18 @@ as a `WARNING:` line with the fix command on stderr.
 | `judge-review.service` | oneshot `run_judge.py --pending` (release due → judge ready → re-scan) | `StartLimitIntervalSec=0` in `[Unit]` (no start limit; the runner is locked and idempotent); `OnFailure=judge-alert@%n.service`; `TimeoutStartSec=3600` |
 | `judge-review.timer` | backstop: starts the service `OnActiveSec=2min`, then `OnUnitInactiveSec=5min` after each run | `Persistent=` not used (it only applies to `OnCalendar=`); a failed path unit delays reviews by ≤ 5 min |
 | `judge-alert@.service` | template, instance = failed unit; `runner/alert.py %i` | appends `ALERT: judge unit <unit> failed (result=..)... Fix: ...` to `runner.log`; `notify-send -u critical` when `DISPLAY`/`WAYLAND_DISPLAY` is set, ≤ 1 per unit per `JUDGE_ALERT_MIN_INTERVAL_S` (900); never enabled; never restarts anything |
+
+Per-profile templates (instance = Hermes profile name; enabled by `install.sh --profile NAME` / `--all-profiles`):
+`judge-review@.path` (`PathChanged=${JUDGE_HERMES_ROOT}/profiles/%i/review/queue`, `Unit=judge-review@%i.service`),
+`judge-review@.timer` (same timings) and `judge-review@.service`
+(`ExecStart=/usr/bin/env HERMES_HOME=<root>/profiles/%i JUDGE_REVIEW_DIR=<root>/profiles/%i/review <python>
+runner/run_judge.py --pending`, `Environment=JUDGE_USAGE_DIR=<default review dir>`), with the limits and
+`OnFailure=` of the default units. `alert.py` names the profile and its units for a `judge-review@NAME.*`
+instance and logs to the alert unit's review dir (the default home's). A finding written with a profile
+`HERMES_HOME` gets the note `hermes profile: NAME` (`notes`, no schema change). The default runner's `--pending`
+ends with `lib/queue.profile_stalls()`: for each other profile whose oldest ready request waited more than
+`JUDGE_STALL_MINUTES` with no runner holding that profile's lock, one `WARNING: Hermes profile NAME is not being
+judged ...` line in `runner.log` per stall (never a non-zero exit); `judge-findings` prints the same lines.
 
 The service is `failed` after any non-zero exit too (a judge backend failure leaves a request queued for retry),
 so the alert also fires for those. The fix command in every alert and warning:

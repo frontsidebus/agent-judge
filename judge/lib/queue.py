@@ -769,12 +769,56 @@ def stall_status(root=None, now: Optional[datetime] = None, minutes: Optional[fl
             "minutes": int((now - since).total_seconds() // 60), "limit": limit}
 
 
-def stall_line(st: Dict[str, Any]) -> str:
-    """One line for humans (judge-findings) about a stall_status() result."""
+def stall_line(st: Dict[str, Any], profile: Optional[str] = None) -> str:
+    """One line for humans (judge-findings) about a stall_status() result. The units named are those of
+    *profile* ("" = the default home; None = the profile HERMES_HOME names)."""
+    if profile is None:
+        try:
+            profile = config.profile_name()
+        except Exception:
+            profile = ""
+    svc, path, timer = config.runner_units(profile)
     return (f"WARNING: judge runner is not running or stalled: {st['count']} review request(s) waiting, the "
             f"oldest since {st['since']} ({st['minutes']} min > {st['limit']:g}). Check: systemctl --user status "
-            "judge-review.path judge-review.service judge-review.timer; fix: systemctl --user reset-failed "
-            "judge-review.service judge-review.path && systemctl --user start judge-review.path")
+            f"{path} {svc} {timer}; fix: systemctl --user reset-failed "
+            f"{svc} {path} && systemctl --user start {path}"
+            + (f" (never enabled? judge/install.sh --profile {profile} --apply --start)" if profile else ""))
+
+
+def profile_stalls(cfg=None, now: Optional[datetime] = None, minutes: Optional[float] = None
+                   ) -> List[Dict[str, Any]]:
+    """Hermes profiles whose review queue nobody is judging: one stall_status() dict per profile under
+    <root>/profiles/ whose oldest ready request waited more than JUDGE_STALL_MINUTES with no runner busy, plus
+    "profile" and "review_dir". Each profile needs its own judge-review@<profile> units (install.sh --profile);
+    this is how a profile created later, or one whose instance failed, gets noticed from the default home.
+    The profile this process itself runs for is left out (its own stall check covers it). Never raises."""
+    out: List[Dict[str, Any]] = []
+    try:
+        cfg = cfg if cfg is not None else config.load_config()
+        own = config.profile_name(cfg)
+        homes = config.profile_homes(cfg)
+    except Exception:
+        return out
+    for name, home in homes.items():
+        if name == own:
+            continue
+        try:
+            st = stall_status(home / "review", now, minutes)
+        except Exception:
+            st = None
+        if st:
+            out.append({**st, "profile": name, "review_dir": str(home / "review")})
+    return out
+
+
+def profile_stall_line(st: Dict[str, Any]) -> str:
+    """One line for humans about a profile_stalls() entry."""
+    svc, path, timer = config.runner_units(st["profile"])
+    return (f"WARNING: Hermes profile {st['profile']} is not being judged: {st['count']} review request(s) "
+            f"waiting in {st['review_dir']}/queue, the oldest since {st['since']} ({st['minutes']} min > "
+            f"{st['limit']:g}). Each profile needs its own runner units. Enable: judge/install.sh --profile "
+            f"{st['profile']} --apply --start; if they are enabled, check: systemctl --user status {path} {svc} "
+            f"{timer}; fix: systemctl --user reset-failed {svc} {path} && systemctl --user start {path}")
 
 
 # ---------------------------------------------------------------- findings

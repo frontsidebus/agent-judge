@@ -78,6 +78,24 @@ What `--apply` does:
 
 With `--with-units` it renders the units into `~/.config/systemd/user/` and enables `judge-review.path`, `judge-review.timer` and `judge-runaway-watch.service` (never the service a path or timer triggers, never the alert template). `--start` runs `daemon-reload`, `reset-failed`, `enable --now` and a `restart` of the path and timer units; without it the commands are printed. Other options: `--hermes-home`, `--review-dir`, `--site-env`, `--python` (the interpreter the hooks run with), `--hermes-python`, `--hermes-src`, `--unit-dir`; see `judge/install.sh --help`.
 
+### Hermes profiles
+
+A Hermes profile (`hermes -p NAME`) runs with `HERMES_HOME=<default home>/profiles/NAME`, so it has its own `config.yaml` (its own `hooks:` block and consent) and its hooks enqueue to its own review dir, `<default home>/profiles/NAME/review`. The default units serve only the default home's queue. Each profile needs two steps:
+
+```bash
+judge/install.sh --hermes-home ~/.hermes/profiles/NAME --apply   # the hooks, into that profile's config.yaml (no --with-units)
+judge/install.sh --profile NAME --apply --start                  # its runner: judge-review@NAME.path and .timer
+judge/install.sh --all-profiles --apply --start                  # ...or a runner for every profile directory with a config.yaml
+```
+
+`--profile` (repeatable) and `--all-profiles` only touch units: they render the templates `judge-review@.{service,path,timer}` (and `judge-alert@.service` if it is not installed), create the profile's review dir, and enable one instance per profile. Without `--apply` they print what they would do; without `--start` they print the `systemctl` commands. Re-running is safe. `--uninstall --profile NAME [--start]` disables that profile's instances and keeps the templates and the review data. `--with-units` together with a profile's `--hermes-home` is refused: it would point the default units at that profile.
+
+A profile created later is not served until you run `--profile` for it. Three things say so: `install.sh` warns on every run with units about each profile that has a `review/queue` and no enabled instance; the default runner writes `WARNING: Hermes profile NAME is not being judged ...` to `runner.log` once per stall, and `judge-findings` prints the same warning; and inside the profile's own sessions the agent gets the runner stall warning through C5 and is told to tell you.
+
+What is shared and what is not: every instance reads the same `judge.env` and site env (mode, models, caps), and all of them count frontier calls in the default home's `usage.json` (`JUDGE_USAGE_DIR`), so `JUDGE_FRONTIER_DAILY_MAX` is one budget for all profiles. Queue, evidence, findings, acks, `runner.log`, the runner lock and `gate-policy.json` are per profile. Findings of a profile carry the note `hermes profile: NAME`. Read them with `HERMES_HOME=~/.hermes/profiles/NAME judge-findings`.
+
+Independence: a profile whose model is the local judge model (`JUDGE_LOCAL_MODEL`) has its sensitive bundles judged by its own model. That is the known gap of the local judge (see the `JUDGE_LOCAL_MODEL` paragraph under [Every setting](#every-setting)), not something the per-profile runner changes; give such a profile a different model or accept local findings as weaker evidence.
+
 The merged block (paths are absolute on your machine; this matches the live install):
 
 ```yaml
@@ -259,6 +277,7 @@ JUDGE_SENSITIVE_FRONTIER_CLAIMS=1    # sensitive completions also get a frontier
 | `SITE_ENV` (or `JUDGE_SITE_ENV` for `install.sh`) | `SITE_ENV=` in judge.env, else `~/.config/deck/site.env` | Path of the site file. Environment or judge.env; never looked up next to the checkout. |
 | `JUDGE_ENV` | `~/.config/judge/judge.env` | Environment only. Path of judge.env (tests, other profiles). The units always read `~/.config/judge/judge.env`. |
 | `JUDGE_ACK_AGENT_ENV` | empty | Environment only. Extra env names (comma-separated) that mark an agent session for `judge-ack`; it can only add markers. |
+| `JUDGE_USAGE_DIR` | empty | Environment only. Directory of the `usage.json` that counts frontier calls, when it is not the review dir. The `judge-review@` units set it to the default home's review dir: one daily cap for all profiles. |
 | `JUDGE_ALERT_MIN_INTERVAL_S` | `900` | Environment only (`judge.env`). Seconds between two desktop alerts for the same failed unit; `runner.log` gets every alert. |
 | `JUDGE_CHECK_UNITS` | `1` | Environment only. `0`: `judge-findings` skips `systemctl --user is-failed` (the tests set it). |
 
@@ -274,7 +293,9 @@ systemd **user** units, installed from the checkout the hooks run from (`install
 | `judge-review.service` | no (triggered) | Oneshot `run_judge.py --pending`: release due deferred requests, judge every ready request, re-scan for requests that arrived meanwhile. No start limit. `TimeoutStartSec=3600`. |
 | `judge-review.timer` | yes | Backstop: starts the service 2 min after the timer starts, then 5 min after each run. A failed or stopped path unit delays reviews; it never stalls them. |
 | `judge-alert@.service` | never (template) | Started by `OnFailure=` of the path unit and the service: logs `ALERT: judge unit … failed … Fix: …` to `runner.log` and runs `notify-send` when a display is set. Never restarts anything. |
-| `judge-runaway-watch.service` | yes | C6: `watch/runaway.py --interval 30`. Read-only: polls the slots probe and alerts in `watch.log`, the journal and the desktop; never cancels or unloads. |
+| `judge-runaway-watch.service` | yes | C6: `watch/runaway.py --interval 30`. Read-only: polls the slots probe and alerts in `watch.log`, the journal and the desktop; never cancels or unloads. One watcher covers every profile: it watches the model server, not a Hermes home. Its alerts and `runaway` requests land in the default home's review dir and do not name a profile. |
+| `judge-review@NAME.path`, `judge-review@NAME.timer` | per profile (`install.sh --profile NAME`) | The same pair for the queue of Hermes profile `NAME` (`<default home>/profiles/NAME/review/queue`); they start `judge-review@NAME.service`. Same limits as the default units. |
+| `judge-review@NAME.service` | no (triggered) | `run_judge.py --pending` with `HERMES_HOME` and `JUDGE_REVIEW_DIR` of that profile, set on the command line so `judge.env` cannot redirect it. Own lock, own `runner.log`; a failing profile does not hold up the others. `OnFailure=` raises the same alert, which names the profile and lands in the default home's `runner.log`. |
 
 The rendered `judge-review.service` sets `PATH=%h/.local/bin:...` (where `claude` usually lives), `UnsetEnvironment=ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN`, and `EnvironmentFile=-%h/.config/judge/judge.env`. The frontier judge never uses the local gateway; do not "fix" a failing frontier call by pointing `claude` at it.
 
@@ -323,6 +344,7 @@ gate.log  watch.log  inject.log  runner.log  hook-errors.log  usage.json  gate-p
 
 - Frontier calls happen only in the runner, never in a hook; C2 and C3 cost nothing.
 - At most `JUDGE_FRONTIER_DAILY_MAX` frontier calls per UTC day, each capped at `JUDGE_FRONTIER_MAX_USD`. Every `claude -p` call counts: the retry after an invalid reply, the follow-up after a probe round, the claims stage of each sensitive completion. At the cap, requests fall back to the local judge and the claims stage is skipped (never re-run locally); the finding says so.
+- With Hermes profiles the cap is shared: every `judge-review@NAME` runner counts in the default home's `usage.json`.
 - `usage.json` holds today's count, the cap and the summed cost the CLI reported (`frontier_usd`; on a subscription login that is the API-equivalent figure, not a bill).
 - Local reviews cost GPU time only. To stop all frontier spend at once, set `JUDGE_MODE=local`.
 
@@ -370,6 +392,8 @@ judge/install.sh --uninstall --dry-run              # show what would be removed
 judge/install.sh --uninstall                        # remove only the judge's hook entries (backup first)
 judge/install.sh --uninstall --with-units --start   # also disable and remove the user units
 ```
+
+With `--with-units`, uninstall also disables every enabled `judge-review@NAME` instance. To stop serving one profile only: `judge/install.sh --uninstall --profile NAME --start`; its hooks are removed with `judge/install.sh --uninstall --hermes-home <that profile's home>`.
 
 Uninstall removes the managed hook entries, and the `hooks:` key itself if nothing else is left in it. It keeps `$JUDGE_REVIEW_DIR` and the consent records, and prints the `hermes hooks revoke` commands for them. To restore the exact previous file, copy back a `config.yaml.bak-judge-*`.
 
