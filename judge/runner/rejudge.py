@@ -18,8 +18,8 @@ and the summary row gets "version_warning": true.
 
 --mode    default: what run_judge.py would choose (a sensitive bundle is judged locally). An explicit
           `--mode frontier` on a sensitive bundle is REFUSED for that request: no model call, an error in
-          summary.json and the table, exit 1. The local model may be a large one that evicts other models,
-          so rejudge never falls back to it silently.
+          summary.json and the table, exit 1. An explicit frontier run never falls back to the local
+          judge silently: the comparison would then be of a different judge.
 --mode frontier-claims  the frontier CLAIMS stage only (collector/claims_only.py): build the claims-only bundle
           from the evidence (no file contents, diffs, paths or user messages), self-check it, and judge it with
           the frontier judge, exactly as run_judge.py's second stage for a sensitive completion does. A bundle

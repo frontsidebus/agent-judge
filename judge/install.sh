@@ -131,7 +131,7 @@ if [[ -z ${JUDGE_REPO_DIR:-} ]]; then
   warn "JUDGE_REPO_DIR is not set (site.env): no repo is infra by location, so deck-repo work is judged locally." \
        "Set JUDGE_REPO_DIR to the deck checkout in site.env (it is never guessed from this checkout's location)."
 fi
-: "${JUDGE_MODE:=frontier}" "${JUDGE_LOCAL_MODEL:=big}" "${JUDGE_FRONTIER_CMD:=claude}"
+: "${JUDGE_MODE:=frontier}" "${JUDGE_LOCAL_MODEL:=coder-fast}" "${JUDGE_FRONTIER_CMD:=claude}"
 : "${JUDGE_RUNAWAY_TOKENS:=20000}" "${JUDGE_RUNAWAY_MINUTES:=10}"
 export JUDGE_MODE JUDGE_LOCAL_MODEL JUDGE_FRONTIER_CMD JUDGE_RUNAWAY_TOKENS JUDGE_RUNAWAY_MINUTES
 

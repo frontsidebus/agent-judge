@@ -320,7 +320,7 @@ def test_rejudge_sensitive_local_flag_judges_locally(env, frontier, local, tmp_p
     assert RG.main([r, "--mode", "frontier", "--sensitive-local", "--out", str(out)]) == 0
     new = json.loads((out / f"{r}.json").read_text())
     assert new["mode"] == "local" and frontier.calls() == [] and len(local["requests"]) == 1
-    assert local["requests"][0]["body"]["model"] == "big"
+    assert local["requests"][0]["body"]["model"] == "coder-fast"
     assert any("refused" in n and "--sensitive-local" in n for n in new["notes"])
     summary = json.loads((out / "summary.json").read_text())
     assert summary["sensitive_local"] is True and "error" not in summary["requests"][0]

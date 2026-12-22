@@ -143,13 +143,13 @@ The workstation runs (in `site.env`):
 JUDGE_MODE=frontier                  # infra-class requests -> frontier judge (claude -p)
 JUDGE_FRONTIER_DAILY_MAX=40          # each sensitive completion adds a claims-stage call, so 20 runs out
 JUDGE_FRONTIER_EXTRA_ARGS="--setting-sources project"   # keep the user's ~/.claude settings and hooks out of the judge
-JUDGE_LOCAL_MODEL=coder-fast         # sensitive-class requests -> already loaded, no model eviction
+JUDGE_LOCAL_MODEL=coder-fast         # sensitive-class requests -> the default; resident, no model eviction
 JUDGE_LOCAL_MAX_SEVERITY=medium      # a local finding is never above medium
 JUDGE_INJECT_LOCAL=0                 # local findings go to you, never into the agent's context
 JUDGE_SENSITIVE_FRONTIER_CLAIMS=1    # sensitive completions also get a frontier claims-only review
 ```
 
-`coder-fast` is the worker's own model family. The cap and the no-injection rule are what make it acceptable for sensitive-only reviews; do not raise the cap or turn injection on with it, and read its findings as hints. `vision` (Gemma) is the recommended alternative but has not been measured as a judge: [re-judge](#commands) stored bundles with it first.
+`coder-fast` is a different model family from `coder`, the agent's default model, so it is an independent judge of work done on `coder`. It is **not** independent when the agent itself runs on `coder-fast` (`hermes-spark -m coder-fast`): the judge is then the worker's own model. `vision` is the same model as `coder`, so it is independent only of a `coder-fast` session. No local alias has been measured as a judge on the current lineup, and in run 1 `coder-fast` judged its own family badly. The cap and the no-injection rule are what make a local judge acceptable for sensitive-only reviews; do not raise the cap or turn injection on, and read local findings as hints. Before changing the alias, [re-judge](#commands) stored bundles with the candidate.
 
 ### Every setting
 
@@ -164,7 +164,7 @@ JUDGE_SENSITIVE_FRONTIER_CLAIMS=1    # sensitive completions also get a frontier
 | `JUDGE_FRONTIER_DAILY_MAX` | `20` | Frontier calls per UTC day, counted in `usage.json`. Past it, requests go to the local judge and the claims stage is skipped. |
 | `JUDGE_FRONTIER_MAX_USD` | `2` | Per-call `--max-budget-usd`. |
 | `JUDGE_FRONTIER_TIMEOUT` | `900` | Seconds per frontier call. |
-| `JUDGE_LOCAL_MODEL` | `big` | Gateway alias of the local judge. |
+| `JUDGE_LOCAL_MODEL` | `coder-fast` | Gateway alias of the local judge. |
 | `JUDGE_LOCAL_URL` | empty | Base URL override; empty = `https://${SPARK_API_HOST}/v1`. |
 | `JUDGE_LOCAL_KEY_FILE` | `~/.config/spark/hermes.key` | File holding the gateway key the local judge sends. |
 | `JUDGE_LOCAL_TIMEOUT` | `600` | Seconds per local call. |

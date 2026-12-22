@@ -15,7 +15,7 @@ ALIASES = CONTRACT["aliases"]
 
 
 def test_contract_version_is_accepted():
-    assert CONTRACT["contract"] == "gateway" and CONTRACT["contract_version"].startswith("1.")
+    assert CONTRACT["contract"] == "gateway" and CONTRACT["contract_version"].startswith("2.")
 
 
 def test_default_local_judge_model_is_an_alias():
