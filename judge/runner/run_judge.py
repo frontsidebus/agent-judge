@@ -313,7 +313,10 @@ def truncation_note(n: int, raw: str, max_tokens: Any, raw_file: str) -> str:
 
 # ------------------------------------------------------------------------------ cost guard
 def _usage_path() -> Path:
-    return C.review_dir() / "usage.json"
+    """usage.json of the review dir, or of JUDGE_USAGE_DIR when set: the judge-review@<profile> units point it
+    at the default home's review dir, so JUDGE_FRONTIER_DAILY_MAX is one cap for every profile, not one each."""
+    shared = (os.environ.get("JUDGE_USAGE_DIR") or "").strip()
+    return (Path(os.path.expanduser(shared)) if shared else C.review_dir()) / "usage.json"
 
 
 def _usage_today(usage: Any, today: str) -> Dict[str, Any]:
@@ -951,6 +954,9 @@ def write_finding(request_id: str, finding: Dict[str, Any], notes: List[str], su
     if versions and V.schema_allows("code_versions"):
         finding["code_versions"] = versions
         notes = list(notes) + [n for n in version_notes(versions) if n not in notes]
+    prof = hermes_profile()
+    if prof:  # the finding says whose work it is, also when it is copied out of profiles/<name>/review
+        notes = list(notes) + [f"hermes profile: {prof}"]
     if notes:
         if V.schema_allows("notes"):
             finding["notes"] = notes
@@ -1404,6 +1410,47 @@ def release_due() -> List[str]:
         return []
 
 
+def hermes_profile() -> str:
+    """The Hermes profile this runner serves ("" = the default home): HERMES_HOME=<root>/profiles/<name>."""
+    try:
+        return C._config.split_profile(str(C.hermes_home()))[1] if C._config is not None else ""
+    except Exception:
+        return ""
+
+
+PROFILE_WARN_STATE = ".profile-warn.json"
+
+
+def warn_unserved_profiles() -> List[str]:
+    """Default home only: one runner.log WARNING per Hermes profile whose queue nobody is judging
+    (lib/queue.profile_stalls: ready requests older than JUDGE_STALL_MINUTES, no runner busy), once per stall
+    (state: PROFILE_WARN_STATE, {profile: oldest stalled request id}). A profile created after the install has
+    no judge-review@<profile> units until `install.sh --profile` enables them; this makes that visible.
+    Returns the profiles warned about. Never fatal, never changes the exit status."""
+    if C._queue is None or not hasattr(C._queue, "profile_stalls") or hermes_profile():
+        return []
+    warned: List[str] = []
+    try:
+        stalls = C._queue.profile_stalls()
+        sp = C.review_dir() / PROFILE_WARN_STATE
+        try:
+            state = C.read_json(sp) if sp.exists() else {}
+        except Exception:
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        new = {st["profile"]: st["oldest"] for st in stalls}
+        for st in stalls:
+            if state.get(st["profile"]) != st["oldest"]:
+                log(C._queue.profile_stall_line(st))
+                warned.append(st["profile"])
+        if new != state:
+            C.write_json(sp, new)
+    except Exception as exc:
+        log(f"profile check failed: {type(exc).__name__}: {exc}")
+    return warned
+
+
 def main(argv: List[str]) -> int:
     if len(argv) != 1 or argv[0] in ("-h", "--help"):
         print(__doc__, file=sys.stderr)
@@ -1432,6 +1479,8 @@ def main(argv: List[str]) -> int:
                     log(f"{rid}: unexpected error: {type(exc).__name__}: {exc}")
                     ok = False
             ids = [r for r in pending_ids() if r not in seen] if argv[0] == "--pending" else []
+        if argv[0] == "--pending":
+            warn_unserved_profiles()
         return 0 if ok else 1
 
 

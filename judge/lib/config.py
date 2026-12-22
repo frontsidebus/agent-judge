@@ -18,6 +18,11 @@ Public API (other judge parts depend on it; keep it stable):
                                                      the site env is unresolved or yields no site value to mask
     hermes_home(cfg=None) -> Path
     review_dir(cfg=None, create=False) -> Path       create=True makes it (mode 700)
+    split_profile(hermes_home) -> (root, name)       ("<root>/profiles/<name>" -> (root, name); else (home, ""))
+    hermes_root(cfg=None) -> Path                    the default Hermes home, also when HERMES_HOME is a profile
+    profile_name(cfg=None) -> str                    the Hermes profile HERMES_HOME names ("" = the default home)
+    profile_homes(cfg=None) -> dict[str, Path]       {name: <root>/profiles/<name>} of every profile directory
+    runner_units(profile="") -> (service, path, timer)   the systemd user units that serve that home's queue
     classify(paths, cfg=None, cwd=None, max_mixed=None) -> "infra" | "sensitive"   per-path rules, see below (#43)
     classify_detail(paths, cfg=None, cwd=None, max_mixed=None) -> dict   the class plus each path's class
     path_class(path, cfg=None, cwd=None) -> "secret" | "scratch" | "infra" | "sensitive"
@@ -265,6 +270,48 @@ def review_dir(cfg: Optional[Mapping[str, str]] = None, create: bool = False) ->
         except OSError:
             pass
     return d
+
+
+# ---------------------------------------------------------------- Hermes profiles
+# `hermes -p NAME` runs with HERMES_HOME=<root>/profiles/NAME, so that profile's hooks enqueue to
+# <root>/profiles/NAME/review (JUDGE_REVIEW_DIR defaults to $HERMES_HOME/review). Each profile's queue is served
+# by its own instance of the judge-review@ template units (runner/units/), named after the profile.
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")   # also a safe systemd instance name
+
+
+def split_profile(home) -> tuple:
+    """(root, name) for a Hermes home of the form <root>/profiles/<name> (name matching PROFILE_NAME_RE), else
+    (home, ""). Purely lexical."""
+    h = str(home or "").rstrip("/")
+    parent, name = os.path.split(h)
+    root, mid = os.path.split(parent)
+    if mid == "profiles" and root and PROFILE_NAME_RE.match(name):
+        return root, name
+    return h, ""
+
+
+def hermes_root(cfg: Optional[Mapping[str, str]] = None) -> Path:
+    return Path(split_profile(_cfg(cfg)["HERMES_HOME"])[0])
+
+
+def profile_name(cfg: Optional[Mapping[str, str]] = None) -> str:
+    return split_profile(_cfg(cfg)["HERMES_HOME"])[1]
+
+
+def profile_homes(cfg: Optional[Mapping[str, str]] = None) -> Dict[str, Path]:
+    """{name: home} of every directory under <root>/profiles/ whose name is a valid profile name (sorted)."""
+    base = hermes_root(cfg) / "profiles"
+    try:
+        names = sorted(e.name for e in os.scandir(base) if e.is_dir() and PROFILE_NAME_RE.match(e.name))
+    except OSError:
+        return {}
+    return {n: base / n for n in names}
+
+
+def runner_units(profile: str = "") -> tuple:
+    """(service, path, timer) unit names of the runner serving the default home ("") or the named profile."""
+    stem = f"judge-review@{profile}" if profile else "judge-review"
+    return f"{stem}.service", f"{stem}.path", f"{stem}.timer"
 
 
 def window_grace(cfg: Optional[Mapping[str, str]] = None) -> int:

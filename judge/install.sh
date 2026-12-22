@@ -6,6 +6,10 @@
 #   judge/install.sh --apply                merge the hooks block, merge SITE_ENV= into judge.env, create the
 #                                           review dir, render the gate policy
 #   judge/install.sh --uninstall [--dry-run]  remove only the judge-managed hook entries (review data is kept)
+#   judge/install.sh --profile NAME [--profile NAME ...] | --all-profiles  [--apply [--start]]
+#                                           units only: serve the review queue of Hermes profiles
+#                                           ($HERMES_HOME/profiles/NAME/review) with judge-review@NAME.{path,timer}.
+#                                           Dry run by default; changes no config.yaml. With --uninstall: disable them.
 #
 # Options:
 #   --hermes-home DIR     Hermes profile home (default: $HERMES_HOME, else ~/.hermes). Use a temp dir for tests.
@@ -21,7 +25,12 @@
 #   --unit-dir DIR        where units go (default: ${XDG_CONFIG_HOME:-~/.config}/systemd/user)
 #   --start               with --with-units: run systemctl --user daemon-reload, reset-failed and enable --now
 #                         (else only print). Units: judge-review.{service,path,timer}, judge-alert@.service
-#                         (OnFailure= alerts, never enabled), watch/judge-runaway-watch.service
+#                         (OnFailure= alerts, never enabled), watch/judge-runaway-watch.service, and the
+#                         per-profile templates judge-review@.{service,path,timer} (enabled only by --profile)
+#   --profile NAME        (repeatable) a Hermes profile under the DEFAULT home: $HERMES_HOME/profiles/NAME. Each
+#                         profile's hooks enqueue to its own review dir, which only its own instance serves.
+#                         The profile's hooks are installed separately: --hermes-home .../profiles/NAME --apply
+#   --all-profiles        every profile directory under $HERMES_HOME/profiles/ that has a config.yaml
 #
 # The hooks block is merged with the Hermes venv's PyYAML. Managed entries carry `managed_by: agent-judge`
 # (Hermes ignores unknown keys in a hook entry), and are also recognised by their command path
@@ -48,6 +57,7 @@ ACTION=install        # install | uninstall
 EXPLICIT_DRY=0
 WITH_UNITS=0
 START=0
+PROFILES=(); ALL_PROFILES=0
 ARG_HERMES_HOME=""; ARG_HERMES_PY=""; ARG_HERMES_SRC=""; ARG_PY=""; ARG_SITE_ENV=""; ARG_REVIEW=""; ARG_UNIT_DIR=""
 
 while (($#)); do
@@ -57,6 +67,8 @@ while (($#)); do
     --uninstall) ACTION=uninstall;;
     --with-units) WITH_UNITS=1;;
     --start) START=1;;
+    --profile) PROFILES+=("${2:?--profile needs a profile name}"); shift;;
+    --all-profiles) ALL_PROFILES=1;;
     --hermes-home) ARG_HERMES_HOME=${2:?--hermes-home needs a dir}; shift;;
     --hermes-python) ARG_HERMES_PY=${2:?--hermes-python needs a path}; shift;;
     --hermes-src) ARG_HERMES_SRC=${2:?--hermes-src needs a dir}; shift;;
@@ -73,6 +85,8 @@ done
 if [[ $ACTION == uninstall ]]; then
   if ((EXPLICIT_DRY)); then MODE=dry-run; else MODE=apply; fi
 fi
+PROFILE_MODE=0
+if ((${#PROFILES[@]})) || ((ALL_PROFILES)); then PROFILE_MODE=1; WITH_UNITS=1; fi
 if ((START)) && ! ((WITH_UNITS)); then die "--start only makes sense with --with-units"; fi
 
 # ---------------------------------------------------------------- paths and site values
@@ -144,10 +158,27 @@ JUDGE_REVIEW_DIR=${JUDGE_REVIEW_DIR/#\~/$HOME}
 export HERMES_HOME JUDGE_REVIEW_DIR JUDGE_DIR
 CONFIG=$HERMES_HOME/config.yaml
 
+# A profile home is <root>/profiles/NAME. The default units belong to the root home; a profile is served by
+# an instance of the judge-review@ templates, which are rendered with the root (JUDGE_HERMES_ROOT).
+PROFILE_NAME_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$'
+JUDGE_HERMES_ROOT=${HERMES_HOME%/}
+if [[ $(basename "$(dirname "$JUDGE_HERMES_ROOT")") == profiles && $(basename "$JUDGE_HERMES_ROOT") =~ $PROFILE_NAME_RE ]]; then
+  own=$(basename "$JUDGE_HERMES_ROOT"); root=$(dirname "$(dirname "$JUDGE_HERMES_ROOT")")
+  if ((PROFILE_MODE)); then
+    die "--profile/--all-profiles name profiles of the default Hermes home; pass --hermes-home $root, not a profile's home"
+  fi
+  if ((WITH_UNITS)) && [[ $ACTION == install ]]; then
+    die "$HERMES_HOME is the home of Hermes profile '$own': --with-units here would point the default units at it. Install its hooks with --hermes-home $HERMES_HOME --apply (no --with-units), then its runner with --hermes-home $root --profile $own --apply --start"
+  fi
+fi
+export JUDGE_HERMES_ROOT
+
 HERMES_PY=${ARG_HERMES_PY:-$HERMES_HOME/hermes-agent/venv/bin/python}
-if [[ ! -x $HERMES_PY && -z $ARG_HERMES_PY ]]; then HERMES_PY=$HOME/.hermes/hermes-agent/venv/bin/python; fi
-[[ -x $HERMES_PY ]] || die "Hermes venv python not found: $HERMES_PY (pass --hermes-python)"
-"$HERMES_PY" -c 'import yaml' 2>/dev/null || die "$HERMES_PY has no PyYAML"
+if ((!PROFILE_MODE)); then   # the profile units need no PyYAML: no config.yaml is edited
+  if [[ ! -x $HERMES_PY && -z $ARG_HERMES_PY ]]; then HERMES_PY=$HOME/.hermes/hermes-agent/venv/bin/python; fi
+  [[ -x $HERMES_PY ]] || die "Hermes venv python not found: $HERMES_PY (pass --hermes-python)"
+  "$HERMES_PY" -c 'import yaml' 2>/dev/null || die "$HERMES_PY has no PyYAML"
+fi
 if [[ -n $ARG_HERMES_SRC ]]; then HERMES_SRC=$ARG_HERMES_SRC
 else HERMES_SRC=$(cd "$(dirname "$HERMES_PY")/../.." 2>/dev/null && pwd || echo "$HERMES_HOME/hermes-agent"); fi
 
@@ -159,6 +190,15 @@ export JUDGE_PYTHON
 
 UNIT_DIR=${ARG_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
 
+if ((PROFILE_MODE)); then
+  echo "== agent judge: $ACTION profile runner units ($MODE)"
+  echo "   judge dir     $JUDGE_DIR"
+  echo "   Hermes home   $JUDGE_HERMES_ROOT (profiles under $JUDGE_HERMES_ROOT/profiles/)"
+  echo "   unit dir      $UNIT_DIR"
+  echo "   usage/alerts  $JUDGE_REVIEW_DIR (one frontier budget and one alert log for all profiles)"
+  echo "   runner python $JUDGE_PYTHON"
+  echo
+else
 echo "== agent judge: $ACTION ($MODE)"
 echo "   judge dir     $JUDGE_DIR"
 echo "   HERMES_HOME   $HERMES_HOME"
@@ -171,6 +211,7 @@ echo "   yaml python   $HERMES_PY"
 echo
 
 [[ -f $CONFIG ]] || die "no config.yaml at $CONFIG (run Hermes once, or pass --hermes-home)"
+fi
 
 if [[ $ACTION == install && $MODE == apply ]]; then
   missing=()
@@ -466,17 +507,10 @@ units_to_enable() { # $@ = installed unit names; .path/.timer units, plus servic
   done
 }
 
-install_units() { # $1 = dry-run|apply
-  local srcs names=() f name
-  mapfile -t srcs < <(unit_sources)
-  if ((${#srcs[@]} == 0)); then warn "no unit files under runner/units/ or watch/ yet"; return 0; fi
-  for f in "${srcs[@]}"; do
-    name=$(basename "$f" .tmpl); names+=("$name")
-    if [[ $1 != apply ]]; then echo "units: would install $f -> $UNIT_DIR/$name"; continue; fi
-    mkdir -p "$UNIT_DIR"
-    # Every unit file is rendered (not only *.tmpl): only ${JUDGE_DIR}-style names known to the judge are
-    # replaced, so systemd's own syntax (%h, $VAR, ${OTHER}) passes through untouched.
-    "$JUDGE_PYTHON" - "$f" "$UNIT_DIR/$name" <<'PY'
+render_unit() { # $1 = source unit file, $2 = destination
+  # Every unit file is rendered (not only *.tmpl): only ${JUDGE_DIR}-style names known to the judge are
+  # replaced, so systemd's own syntax (%h, %i, $VAR, ${OTHER}) passes through untouched.
+  "$JUDGE_PYTHON" - "$1" "$2" <<'PY'
 import os, re, sys
 src, dst = sys.argv[1:3]
 allowed = {"JUDGE_DIR", "JUDGE_REVIEW_DIR", "HERMES_HOME", "JUDGE_PYTHON"} | {
@@ -485,7 +519,132 @@ text = open(src, encoding="utf-8").read()
 text = re.sub(r"\$\{([A-Z][A-Z0-9_]*)\}", lambda m: os.environ[m.group(1)] if m.group(1) in allowed else m.group(0), text)
 open(dst, "w", encoding="utf-8").write(text)
 PY
-    chmod 644 "$UNIT_DIR/$name"
+  chmod 644 "$2"
+}
+
+enabled_profile_units() { # prints the judge-review@NAME.{path,timer} instances enabled in $UNIT_DIR (wants links)
+  local f
+  for f in "$UNIT_DIR"/default.target.wants/judge-review@*.path "$UNIT_DIR"/timers.target.wants/judge-review@*.timer; do
+    [[ -L $f || -e $f ]] && basename "$f"
+  done
+  return 0
+}
+
+profile_served() { # $1 = profile name: an enabled instance watches or polls its queue
+  [[ -L $UNIT_DIR/default.target.wants/judge-review@$1.path || -L $UNIT_DIR/timers.target.wants/judge-review@$1.timer ]]
+}
+
+profile_names() { # prints every profile dir under the default home that has a config.yaml
+  local d n
+  for d in "$JUDGE_HERMES_ROOT"/profiles/*/; do
+    [[ -f ${d}config.yaml ]] || continue
+    n=$(basename "$d")
+    if [[ $n =~ $PROFILE_NAME_RE ]]; then echo "$n"
+    else warn "profile directory '$n' has a name the units cannot carry (allowed: letters, digits, _ . -); skipped"; fi
+  done
+  return 0
+}
+
+SERVING=()   # profiles this run sets up (not reported as unserved)
+warn_unserved_profiles() { # profiles that queue review requests and have no enabled runner instance
+  local n
+  while IFS= read -r n; do
+    [[ -n $n && -d $JUDGE_HERMES_ROOT/profiles/$n/review/queue ]] || continue
+    [[ " ${SERVING[*]} " == *" $n "* ]] && continue
+    profile_served "$n" && continue
+    warn "Hermes profile '$n' queues review requests ($JUDGE_HERMES_ROOT/profiles/$n/review/queue) and no runner serves it: nothing it does is judged. Enable: $JUDGE_DIR/install.sh --profile $n --apply --start"
+  done < <(profile_names 2>/dev/null)
+  return 0
+}
+
+profile_units() { # $1 = dry-run|apply; installs the judge-review@ templates and enables one instance per profile
+  local names=() n f name inst=() svcs=() dir
+  if ((ALL_PROFILES)); then mapfile -t names < <(profile_names); fi
+  for n in "${PROFILES[@]}"; do
+    [[ $n =~ $PROFILE_NAME_RE ]] || die "bad profile name: '$n' (allowed: letters, digits, _ . -)"
+    [[ " ${names[*]} " == *" $n "* ]] || names+=("$n")
+  done
+  ((${#names[@]})) || die "no Hermes profile found under $JUDGE_HERMES_ROOT/profiles/ (a profile is a directory with a config.yaml)"
+  for n in "${names[@]}"; do
+    dir=$JUDGE_HERMES_ROOT/profiles/$n
+    [[ -d $dir ]] || die "no such Hermes profile: $n (no directory $dir)"
+    inst+=("judge-review@$n.path" "judge-review@$n.timer"); svcs+=("judge-review@$n.service")
+  done
+  SERVING=("${names[@]}")
+
+  if [[ $ACTION == uninstall ]]; then
+    if ((START)) && [[ $1 == apply ]]; then
+      systemctl --user disable --now "${inst[@]}" || true
+      echo "units: disabled ${inst[*]}"
+    else
+      echo "To stop serving ${names[*]}:"
+      echo "  systemctl --user disable --now ${inst[*]}"
+      echo "  (add --start to have this script run it)"
+    fi
+    echo "The templates judge-review@.* stay installed (other profiles may use them); review data is kept."
+    return 0
+  fi
+
+  local tmpl=() missing=()
+  for f in service path timer; do
+    [[ -f $JUDGE_DIR/runner/units/judge-review@.$f ]] && tmpl+=("$JUDGE_DIR/runner/units/judge-review@.$f") \
+      || missing+=("runner/units/judge-review@.$f")
+  done
+  ((${#missing[@]} == 0)) || die "missing unit templates: ${missing[*]}"
+  # OnFailure= of the instances needs the alert template; an installed one (rendered by --with-units) is kept.
+  if [[ ! -e $UNIT_DIR/judge-alert@.service && -f $JUDGE_DIR/runner/units/judge-alert@.service ]]; then
+    tmpl+=("$JUDGE_DIR/runner/units/judge-alert@.service")
+  fi
+  for f in "${tmpl[@]}"; do
+    name=$(basename "$f")
+    if [[ $1 != apply ]]; then echo "units: would install $f -> $UNIT_DIR/$name"; continue; fi
+    mkdir -p "$UNIT_DIR"
+    render_unit "$f" "$UNIT_DIR/$name"
+    echo "units: installed $UNIT_DIR/$name"
+  done
+  echo
+  for n in "${names[@]}"; do
+    dir=$JUDGE_HERMES_ROOT/profiles/$n
+    if [[ ! -f $dir/config.yaml ]] || ! grep -q 'judge/hooks/enqueue\.py' "$dir/config.yaml"; then
+      warn "profile '$n' has no judge hooks in $dir/config.yaml: nothing will be queued for its runner. Install them: $JUDGE_DIR/install.sh --hermes-home $dir --apply"
+    fi
+    if [[ $1 == apply ]]; then
+      mkdir -p "$dir/review"; chmod 700 "$dir/review"
+      for f in queue queue/deferred evidence findings acks done snapshots; do
+        mkdir -p "$dir/review/$f"; chmod 700 "$dir/review/$f"
+      done
+      echo "profile $n: review dir $dir/review (mode 700); units judge-review@$n.path judge-review@$n.timer"
+    else
+      echo "profile $n: would serve $dir/review with judge-review@$n.path judge-review@$n.timer"
+    fi
+  done
+  echo
+  if ((START)) && [[ $1 == apply ]]; then
+    systemctl --user daemon-reload
+    systemctl --user reset-failed "${svcs[@]}" "${inst[@]}" 2>/dev/null || true
+    systemctl --user enable --now "${inst[@]}"
+    systemctl --user restart "${inst[@]}"
+    echo "units: enabled and started ${inst[*]}"
+  else
+    echo "To start the profile runners:"
+    echo "  systemctl --user daemon-reload"
+    echo "  systemctl --user reset-failed ${svcs[*]} ${inst[*]}"
+    echo "  systemctl --user enable --now ${inst[*]}"
+    echo "  systemctl --user restart ${inst[*]}   # apply changed [Path]/[Timer] settings to running units"
+    echo "  (add --start to have this script run them)"
+  fi
+  if [[ $1 != apply ]]; then echo; echo "Dry run: nothing changed. Re-run with --apply to install."; fi
+}
+
+install_units() { # $1 = dry-run|apply
+  local srcs names=() f name
+  mapfile -t srcs < <(unit_sources)
+  if ((${#srcs[@]} == 0)); then warn "no unit files under runner/units/ or watch/ yet"; return 0; fi
+  for f in "${srcs[@]}"; do
+    name=$(basename "$f" .tmpl); names+=("$name")
+    if [[ $1 != apply ]]; then echo "units: would install $f -> $UNIT_DIR/$name"; continue; fi
+    mkdir -p "$UNIT_DIR"
+    render_unit "$f" "$UNIT_DIR/$name"
     echo "units: installed $UNIT_DIR/$name"
   done
   local enable; mapfile -t enable < <(units_to_enable "${names[@]}")
@@ -518,7 +677,7 @@ uninstall_units() { # $1 = dry-run|apply
   mapfile -t srcs < <(unit_sources)
   for f in "${srcs[@]}"; do names+=("$(basename "$f" .tmpl)"); done
   ((${#names[@]})) || return 0
-  mapfile -t enable < <(units_to_enable "${names[@]}")
+  mapfile -t enable < <(units_to_enable "${names[@]}"; enabled_profile_units)   # plus every profile instance
   if ((START)) && [[ $1 == apply ]]; then
     systemctl --user disable --now "${enable[@]}" || true
   else
@@ -537,6 +696,12 @@ hermes_cmd() { # how to call hermes for this profile
 }
 
 # ---------------------------------------------------------------- main
+if ((PROFILE_MODE)); then
+  profile_units "$MODE"
+  [[ $ACTION == uninstall ]] || warn_unserved_profiles
+  exit 0
+fi
+
 merge_hooks "$ACTION" "$MODE"
 echo
 
@@ -567,6 +732,8 @@ if ((WITH_UNITS)) && [[ $JUDGE_ENV_FILE != "$HOME/.config/judge/judge.env" ]]; t
 fi
 render_policy "$MODE"
 ((WITH_UNITS)) && { echo; install_units "$MODE"; }
+# A profile's hooks enqueue to its own review dir, which the default units do not serve.
+if ((WITH_UNITS)) || [[ -e $UNIT_DIR/judge-review.path ]]; then warn_unserved_profiles; fi
 
 H=$(hermes_cmd)
 auto=$("$HERMES_PY" -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1])) or {}; print(d.get("hooks_auto_accept") is True)' "$CONFIG")

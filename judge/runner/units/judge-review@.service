@@ -1,0 +1,32 @@
+# systemd USER template: judge every pending request of ONE Hermes profile once (oneshot). The instance name is
+# the profile: judge-review@NAME.service serves ${JUDGE_HERMES_ROOT}/profiles/NAME/review, the queue the hooks of
+# `hermes -p NAME` write to (they run with HERMES_HOME=<root>/profiles/NAME). Triggered by judge-review@NAME.path
+# and judge-review@NAME.timer; the default home keeps its own judge-review.service.
+# ${JUDGE_DIR}, ${JUDGE_PYTHON}, ${JUDGE_HERMES_ROOT} (the default Hermes home) and ${JUDGE_REVIEW_DIR} (the
+# default home's review dir) are rendered by judge/install.sh; instances are enabled by
+#   judge/install.sh --profile NAME --apply --start        (or --all-profiles)
+# Run by hand:  systemctl --user start judge-review@NAME.service ; journalctl --user -u 'judge-review@NAME'
+[Unit]
+Description=judge: review pending agent-judge requests of Hermes profile %i
+After=network-online.target
+# As judge-review.service (#40): no start limit, the runner takes a lock per review dir and is idempotent.
+StartLimitIntervalSec=0
+# #41: a failure is logged to the default home's runner.log and shown on the desktop; %n names this instance.
+OnFailure=judge-alert@%n.service
+
+[Service]
+Type=oneshot
+# `claude` usually lives in ~/.local/bin, which the user manager's PATH may lack.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# One frontier budget for all profiles: usage.json of the default home counts every runner's frontier calls.
+Environment=JUDGE_USAGE_DIR=${JUDGE_REVIEW_DIR}
+# Optional overrides (JUDGE_MODE, JUDGE_FRONTIER_DAILY_MAX, JUDGE_LOCAL_MAX_TOKENS, ...)
+EnvironmentFile=-%h/.config/judge/judge.env
+# Never point the frontier judge at the local gateway; run_judge.py also strips these from the child.
+UnsetEnvironment=ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+# The profile's home and review dir are set on the command line, after judge.env is applied: nothing in
+# judge.env can point an instance at another profile's (or the default home's) queue.
+ExecStart=/usr/bin/env HERMES_HOME=${JUDGE_HERMES_ROOT}/profiles/%i JUDGE_REVIEW_DIR=${JUDGE_HERMES_ROOT}/profiles/%i/review ${JUDGE_PYTHON} ${JUDGE_DIR}/runner/run_judge.py --pending
+TimeoutStartSec=3600
+Nice=10
+NoNewPrivileges=yes

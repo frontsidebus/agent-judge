@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """judge/runner/alert.py <failed-unit>: alert that a judge systemd unit failed (#41). Stdlib only.
 
-Run by judge-alert@.service, which judge-review.service and judge-review.path start through OnFailure=.
+Run by judge-alert@.service, which judge-review.service and judge-review.path start through OnFailure=, and so
+do the per-profile instances judge-review@<profile>.service/.path: their alerts name the profile and its units,
+and land in the same place (the default home's runner.log and the desktop), so one log shows every failure.
   - Always appends one line to $JUDGE_REVIEW_DIR/runner.log: the failed unit, systemd's result
     ($MONITOR_SERVICE_RESULT / $MONITOR_EXIT_STATUS, set by systemd for OnFailure= units) and the fix command.
   - Runs `notify-send` when DISPLAY or WAYLAND_DISPLAY is set and notify-send exists, at most once per unit
@@ -30,12 +32,35 @@ STATE = ".alert-state.json"
 _UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:-]{1,128}$")
 
 
-def fix_command() -> str:
-    return FIX
+_INSTANCE_RE = re.compile(r"^judge-review@([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})\.(?:service|path|timer)$")
+
+
+def profile_of(unit: str) -> str:
+    """The Hermes profile a failed judge-review@<profile>.* unit serves ("" for the default units)."""
+    m = _INSTANCE_RE.match(unit or "")
+    return m.group(1) if m else ""
+
+
+def fix_command(unit: str = "") -> str:
+    prof = profile_of(unit)
+    if not prof:
+        return FIX
+    return (f"systemctl --user reset-failed judge-review@{prof}.service judge-review@{prof}.path && "
+            f"systemctl --user start judge-review@{prof}.path")
 
 
 def message(unit: str, env=None) -> str:
     env = os.environ if env is None else env
+    prof = profile_of(unit)
+    if prof:
+        units = f"judge-review@{prof}.service judge-review@{prof}.path"
+        bits = [f"{k}={env[v]}" for k, v in (("result", "MONITOR_SERVICE_RESULT"), ("exit", "MONITOR_EXIT_CODE"),
+                                              ("status", "MONITOR_EXIT_STATUS")) if env.get(v)]
+        detail = f" ({', '.join(bits)})" if bits else ""
+        return (f"ALERT: judge unit {unit} failed{detail}. Reviews of Hermes profile {prof} may not run (the "
+                f"gate still works, so sessions look judged). Check: systemctl --user status {units}; "
+                f"journalctl --user -u 'judge-review@{prof}' -n 50; runner.log in that profile's review dir. "
+                f"Fix: {fix_command(unit)}")
     bits = [f"{k}={env[v]}" for k, v in (("result", "MONITOR_SERVICE_RESULT"), ("exit", "MONITOR_EXIT_CODE"),
                                           ("status", "MONITOR_EXIT_STATUS")) if env.get(v)]
     detail = f" ({', '.join(bits)})" if bits else ""

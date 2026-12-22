@@ -8,6 +8,8 @@ Operator view (settings, pause and resume, troubleshooting): [judge/README.md](.
 | `judge-review.service` | no (triggered) | Oneshot `runner/run_judge.py --pending`: release due deferred requests into `queue/`, judge every ready request, re-scan. `StartLimitIntervalSec=0` in `[Unit]`: no start limit (#40). `OnFailure=judge-alert@%n.service`. |
 | `judge-review.timer` | yes | Backstop (#40): starts the service `OnActiveSec=2min` after the timer starts, then `OnUnitInactiveSec=5min` after each run. A failed or stopped path unit delays reviews by minutes, never for good. (`Persistent=` only applies to `OnCalendar=` timers, so it is not set.) |
 | `judge-alert@.service` | never (template) | Started by `OnFailure=` with the failed unit as the instance: `runner/alert.py %i` appends `ALERT: judge unit <unit> failed (result=…) … Fix: …` to `$JUDGE_REVIEW_DIR/runner.log` and runs `notify-send` when `DISPLAY`/`WAYLAND_DISPLAY` is set (≤ 1 per unit per `JUDGE_ALERT_MIN_INTERVAL_S`, default 900). It never restarts anything (#41). |
+| `judge-review@.path`, `judge-review@.timer` | per profile | Templates; the instance name is a Hermes profile. `judge-review@NAME.path` watches `${JUDGE_HERMES_ROOT}/profiles/NAME/review/queue`, the timer is the same backstop; both start `judge-review@NAME.service`. Enabled by `install.sh --profile NAME` / `--all-profiles`, never by `--with-units` alone. |
+| `judge-review@.service` | no (triggered) | Template. `ExecStart=/usr/bin/env HERMES_HOME=<root>/profiles/%i JUDGE_REVIEW_DIR=<root>/profiles/%i/review … run_judge.py --pending`: the two paths are on the command line because `EnvironmentFile=` (judge.env) overrides `Environment=`, and an instance must never be redirected to another queue. `Environment=JUDGE_USAGE_DIR=<default review dir>`: one frontier budget. `%i` is used as written (no unescaping), so a profile name may contain `-`, `_` and `.`. `OnFailure=judge-alert@%n.service`. |
 | `judge-runaway-watch.service` (in `watch/`) | yes | C6 watcher: `watch/runaway.py --interval 30`, `Restart=on-failure`. Read-only: polls the slots probe, alerts to `watch.log`, the journal and the desktop, and queues a `runaway` review; never cancels or unloads. Long-running, so restart it after a change under `watch/`. |
 
 - Installed by `judge/install.sh --with-units [--start]`, which renders `${JUDGE_DIR}`, `${JUDGE_PYTHON}`,
@@ -15,6 +17,14 @@ Operator view (settings, pause and resume, troubleshooting): [judge/README.md](.
   path and timer units (plus `watch/judge-runaway-watch.service`), never the service or the template. With
   `--start` it runs `daemon-reload`, `reset-failed`, `enable --now` and `restart` of the path/timer units (so
   changed settings apply to running units); without it, it prints those commands.
+- Why one instance per profile, not one runner looping over `profiles/*`: each profile keeps its own path
+  trigger (a loop would wait for the default queue or the 5 min timer), its own lock, timeout and `failed`
+  state (a profile whose collector or backend fails does not delay or fail the others, and the alert names
+  it), and the runner code stays single-directory. The cost is that a new profile has no instance until
+  `install.sh --profile NAME` runs; `install.sh`, the default runner (`runner.log`, once per stall),
+  `judge-findings` and the C5 stall warning in that profile's sessions all report it.
+- Two instances judging at once just queue at the local gateway; frontier calls of all instances count in one
+  `usage.json` (`JUDGE_USAGE_DIR`).
 - Why the limits (pilot 2, #40): deferred plan requests made most `--pending` runs exit in ~60 ms, so a burst
   of plan writes started the service 5 times in 1 s, hit systemd's default `StartLimitBurst=5` per 10 s, and left
   `judge-review.service` (`start-limit-hit`) and `judge-review.path` (`unit-start-limit-hit`) failed: nothing was

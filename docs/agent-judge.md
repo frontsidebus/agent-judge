@@ -158,7 +158,7 @@ hooks ─> queue/<id>.json ─> collector ─> evidence/<id>/ ─> runner ─> j
             a plan waits)                                     or local)     or local)      └─> C5 inject ─> acks/
 ```
 
-All of it is files in `$JUDGE_REVIEW_DIR` (default `$HERMES_HOME/review`), so both sides stay simple and auditable. The layout and every schema are in [CONTRACT.md](../judge/CONTRACT.md).
+All of it is files in `$JUDGE_REVIEW_DIR` (default `$HERMES_HOME/review`), so both sides stay simple and auditable. The layout and every schema are in [CONTRACT.md](../judge/CONTRACT.md). A Hermes profile (`hermes -p NAME`) has its own `HERMES_HOME`, so its own review dir and its own runner instance (`judge-review@NAME`); the frontier budget is shared. A profile without an enabled instance is reported by the installer, the default runner and `judge-findings` ([README](../judge/README.md#hermes-profiles)).
 
 ### Queue
 
