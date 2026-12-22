@@ -31,8 +31,9 @@ call; a piece that fails is withheld (MixedFreeText). The local judge gets real 
 Settings (environment, else site.env via lib/config.py):
   JUDGE_MODE, JUDGE_FRONTIER_CMD, JUDGE_FRONTIER_MODEL (optional --model), JUDGE_FRONTIER_DAILY_MAX,
   JUDGE_FRONTIER_MAX_USD (per call --max-budget-usd, default 2), JUDGE_FRONTIER_TIMEOUT (900 s),
-  JUDGE_FRONTIER_EXTRA_ARGS, JUDGE_LOCAL_MODEL (big; `vision` (Gemma) is recommended: a different model
-  family from the Qwen worker, so it does not share the worker's blind spots), JUDGE_LOCAL_KEY_FILE (~/.config/spark/hermes.key),
+  JUDGE_FRONTIER_EXTRA_ARGS, JUDGE_LOCAL_MODEL (coder-fast: a different model
+  family from the agent's default model `coder`, so it does not share that model's blind spots; `vision` is the
+  same model as `coder` and is NOT an independent judge of it), JUDGE_LOCAL_KEY_FILE (~/.config/spark/hermes.key),
   JUDGE_LOCAL_MAX_TOKENS (4096; a reply cut off there is noted in the finding and re-asked with
   JUDGE_LOCAL_RETRY_MAX_TOKENS, default 2x), JUDGE_LOCAL_TIMEOUT (600 s), JUDGE_LOCAL_URL (full base URL override,
   e.g. for tests; default https://${SPARK_API_HOST}/v1), JUDGE_BUNDLE_MAX_CHARS (150000 frontier,
@@ -255,7 +256,7 @@ def local_max_tokens(retry_after_truncation: bool = False) -> int:
 
 def call_local(messages: List[Dict[str, str]], max_tokens: Optional[int] = None) -> Tuple[str, str]:
     url, key = _local_url(), _local_key()
-    model = C.setting("JUDGE_LOCAL_MODEL", "big")
+    model = C.setting("JUDGE_LOCAL_MODEL", "coder-fast")
     LAST_LOCAL.clear()
     body: Dict[str, Any] = {
         "model": model,

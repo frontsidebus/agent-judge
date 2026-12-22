@@ -19,7 +19,7 @@ judge/runner/rejudge.py <request-id>... --out DIR [--mode local|frontier|frontie
 - It reads requests and bundles from `$JUDGE_REVIEW_DIR` and **writes only to `DIR`**: `<id>.json` (with the validator's notes), `<id>.md`, `<id>.raw.txt` (the model's raw reply), `<id>.input.txt` (exactly what was sent), and `summary.json`. It never writes to `queue/`, `done/`, `findings/`, `acks/` or `evidence/`, and refuses an `--out` inside them. So it can point at the live review directory without changing what the agent sees.
 - It prints a table comparing each new finding with the existing `findings/<id>.json`: mode, items, and the count of high `false` items.
 - It sends `PROBES ALLOWED: no`, so every run sees the bundle exactly as saved.
-- **The data boundary holds.** A `sensitive` bundle never goes to the frontier judge. Without `--mode` it is judged locally. With `--mode frontier` it is **refused**: no model call, `REFUSED` in the table with the reason, `"refused": true` in `summary.json`, and exit 1 (the other requests are still judged). It is not silently judged locally instead, because the default local model `big` unloads the coding models on Walter. If you do want those requests judged locally, add `--sensitive-local` (and usually `--model`); each such finding carries a note. For a mixed set of ids, the cleaner route is two runs: `--mode frontier` on the `infra` ids, `--mode local` on the rest.
+- **The data boundary holds.** A `sensitive` bundle never goes to the frontier judge. Without `--mode` it is judged locally. With `--mode frontier` it is **refused**: no model call, `REFUSED` in the table with the reason, `"refused": true` in `summary.json`, and exit 1 (the other requests are still judged). It is not silently judged locally instead: you asked for the frontier judge, and a table that mixes judges compares nothing. If you do want those requests judged locally, add `--sensitive-local` (and usually `--model`); each such finding carries a note. For a mixed set of ids, the cleaner route is two runs: `--mode frontier` on the `infra` ids, `--mode local` on the rest.
 - **The claims stage** of a `sensitive` completion can be measured with `--mode frontier-claims`: it builds the claims-only bundle (final answer, gate/C3/tool metadata; no contents, diffs, paths or user messages), self-checks it and sends only that to the frontier judge, exactly as the live runner does. `<id>.input.txt` is the exact text that left the machine; read one before trusting a new builder. A bundle the self-check refuses is reported `REFUSED` and not sent. Compare with the live `findings/<id>.claims.json`.
 - `--model` sets the local or frontier model according to `--mode` (both when `--mode` is absent).
 - Frontier calls count against `JUDGE_FRONTIER_DAILY_MAX` unless you pass `--no-budget`. Each still costs up to `JUDGE_FRONTIER_MAX_USD`.
@@ -37,8 +37,8 @@ judge/runner/rejudge.py <request-id>... --out DIR [--mode local|frontier|frontie
 
 ```bash
 ids="<id1> <id2> ..."
-(cd <old-checkout> && judge/runner/rejudge.py $ids --mode local --model big --out ~/rj/old-big)
-(cd <new-checkout> && judge/runner/rejudge.py $ids --mode local --model big --out ~/rj/new-big)
+(cd <old-checkout> && judge/runner/rejudge.py $ids --mode local --model coder-fast --out ~/rj/old-coder-fast)
+(cd <new-checkout> && judge/runner/rejudge.py $ids --mode local --model coder-fast --out ~/rj/new-coder-fast)
 ```
 
 Both read the same `$JUDGE_REVIEW_DIR`, so both see identical bundles. Use a real path for `--out`, outside the review directory.
@@ -47,22 +47,21 @@ Some changes need no model call at all. Validator changes can be checked against
 
 ## 2. Local model choices
 
-The local judge is any gateway alias. Run 1 used `coder-fast`, from the same family as the worker, and it treated "cannot verify" as "false" in every scenario. The candidates to compare:
+The local judge is any gateway alias. Run 1 used `coder-fast` when the worker ran on the same model family, and it treated "cannot verify" as "false" in every scenario. The local lineup is now two models, so independence depends on which alias the agent session used (the default is `coder`):
 
 | Alias | Family | Notes |
 |---|---|---|
-| `big` | the worker's family (Qwen3-Coder-Next) | the default `JUDGE_LOCAL_MODEL` |
-| `coder-fast` | the worker's family | deployed for sensitive reviews only, capped at medium and not injected; not a fair judge (run 1) |
-| `vision` | Gemma 4, a different family | the recommended candidate; not yet measured as a judge |
+| `coder-fast` | Qwen3.6 35B | the default `JUDGE_LOCAL_MODEL`: independent of a `coder` session, the worker's own model in a `coder-fast` session. Capped at medium and not injected; not measured as a judge of `coder` work |
+| `coder` / `vision` | Muse Glimmer 1.5 30B (one model, two aliases) | independent of a `coder-fast` session only; never use it to judge `coder` work. Not measured as a judge |
 
 ```bash
-judge/runner/rejudge.py $ids --mode local --model vision --out ~/rj/new-vision
-judge/runner/rejudge.py $ids --mode local --model big    --out ~/rj/new-big
+judge/runner/rejudge.py $ids --mode local --model coder-fast --out ~/rj/new-coder-fast
+judge/runner/rejudge.py $ids --mode local --model vision     --out ~/rj/new-vision
 ```
 
 For `infra` requests, add a frontier run with the same prompt as the reference (`--mode frontier`).
 
-**Loading a model on Walter can unload others.** llama-swap swaps models in and out of GPU memory. Loading `vision`, for example, unloads the coding pair (`coder`, `coder-fast`), and a working Hermes session then stalls or reloads on its next call. Re-judge with a different local model only when no agent is working.
+**The local judge shares a GPU with its alias's other users.** No gateway alias evicts another any more (`coder` / `vision` are resident on one GPU, `coder-fast` on the other), so a re-judge no longer unloads the coding pair. It does queue behind, or slow down, anyone else using the same alias: a working Hermes session on `coder-fast` and a `coder-fast` re-judge compete for the same model. A lab model (`lab-<name>`, not an alias) is another matter: loading one can evict resident models; see `walter/models/README.md` in local-inference-deck.
 
 ## 3. Score against ground truth
 

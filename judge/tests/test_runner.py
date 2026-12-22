@@ -37,7 +37,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("JUDGE_REVIEW_DIR", str(review))
     monkeypatch.setenv("SITE_ENV", str(tmp_path / "no-site.env"))  # never read the real site.env
     monkeypatch.setenv("JUDGE_LOCAL_KEY_FILE", str(keyf))
-    monkeypatch.setenv("JUDGE_LOCAL_MODEL", "big")
+    monkeypatch.setenv("JUDGE_LOCAL_MODEL", "coder-fast")
     monkeypatch.setenv("JUDGE_PROBES", "0")
     for k in ("JUDGE_MODE", "JUDGE_FRONTIER_CMD", "JUDGE_FRONTIER_DAILY_MAX", "JUDGE_LOCAL_URL",
               "JUDGE_FRONTIER_MODEL", "SPARK_API_HOST", "JUDGE_LOCAL_MAX_SEVERITY",
@@ -122,7 +122,7 @@ def local(monkeypatch):
                 return
             i = min(len(state["requests"]), len(state["replies"])) - 1
             fin = state.get("finish") or []
-            out = {"model": "big-served", "choices": [{"message": {"role": "assistant", "content": state["replies"][i]},
+            out = {"model": "coder-fast-served", "choices": [{"message": {"role": "assistant", "content": state["replies"][i]},
                                                        "finish_reason": fin[i] if i < len(fin) else "stop"}]}
             data = json.dumps(out).encode()
             self.send_response(200)
@@ -191,12 +191,12 @@ def test_local_mode(env, local, monkeypatch):
     enqueue(env, r)
     assert RJ.main([r]) == 0
     f = finding(env, r)
-    assert f["mode"] == "local" and f["judge"] == "big-served"
+    assert f["mode"] == "local" and f["judge"] == "coder-fast-served"
     (req,) = local["requests"]
     assert req["path"] == "/v1/chat/completions"
     assert req["auth"] == f"Bearer {KEY}"
     body = req["body"]
-    assert body["model"] == "big" and isinstance(body["max_tokens"], int) and body["max_tokens"] > 0
+    assert body["model"] == "coder-fast" and isinstance(body["max_tokens"], int) and body["max_tokens"] > 0
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert body["response_format"] == {"type": "json_object"}
     assert body["messages"][0]["role"] == "system" and "R7" in body["messages"][0]["content"]
@@ -524,8 +524,8 @@ def test_truncated_reply_is_noted_and_kept(env, local, monkeypatch):
     assert "1 item(s) with a parseable severity (1 high" in notes
     assert f"evidence/{r}/judge-raw.txt" in notes and "comes from reply 2 (max_tokens=2000)" in notes
     raw = (env / "evidence" / r / "judge-raw.txt").read_text()
-    assert "judge reply 1 (local, big-served, TRUNCATED: finish_reason=length)" in raw
-    assert TRUNCATED in raw and "judge reply 2 (local, big-served) =====" in raw
+    assert "judge reply 1 (local, coder-fast-served, TRUNCATED: finish_reason=length)" in raw
+    assert TRUNCATED in raw and "judge reply 2 (local, coder-fast-served) =====" in raw
     assert "reply 1 was truncated" in (env / "findings" / f"{r}.md").read_text()
 
 

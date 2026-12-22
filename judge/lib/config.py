@@ -74,7 +74,7 @@ HOST_RULES = frozenset({"remote-mutation", "remote-opaque", "remote-copy"})
 # needs a fallback for.  Values are strings, like everything else loaded from site.env.
 DEFAULTS: Dict[str, str] = {
     "JUDGE_MODE": "frontier",              # frontier|local
-    "JUDGE_LOCAL_MODEL": "big",
+    "JUDGE_LOCAL_MODEL": "coder-fast",
     "JUDGE_FRONTIER_CMD": "claude",
     "JUDGE_SSH_ALIASES": "",               # ssh aliases that reach the edge (space-separated)
     "EDGE_SSH_USER": "ubuntu",
